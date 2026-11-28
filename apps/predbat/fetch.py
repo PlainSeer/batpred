@@ -40,8 +40,6 @@ from utils import (
 )
 from battery_rate_grid import clean_rate_grid_samples, combine_rate_grid, fit_rate_grid, manual_rate_grid, merge_rate_grid_samples, rate_grid_table
 from battery_curve import charge_day
-from load_forecast_guard import LoadForecastGuard
-from load_forecast_source import source_settings, choose_planning_source
 from const import (
     MINUTE_WATT,
     PREDICT_STEP,
@@ -1587,8 +1585,6 @@ class Fetch:
         Fetch all the data, e.g. energy rates, load, PV predictions, car plan etc.
         """
 
-        # Counterfactuals are reusable only within this fetch, after its load inputs are complete.
-        self.load_forecast_guard_classic = None
         prev_octopus_slots = self.octopus_slots.copy()
         prev_octopus_saving_slots = self.octopus_saving_slots.copy()
         prev_octopus_free_slots = self.octopus_free_slots.copy()
@@ -1647,23 +1643,12 @@ class Fetch:
                 self.iboost_today = dp2(abs(self.iboost_energy_today[0] - self.iboost_energy_today[self.minutes_since_day_start()]))
                 self.log("iBoost energy today from sensor reads {} kWh".format(self.iboost_today))
 
-        # Observe all candidates independently of which supplies the plan.
-        observed_ml_forecast = {}
+        # Fetch ML forecast if enabled
         load_ml_forecast = {}
-        guard_mode = self.get_arg("load_ml_guard_mode", "monitor")
-        _, _, source_requested = source_settings(guard_mode, self.get_arg("load_forecast_source", "auto"), self.get_arg("load_forecast_auto_default", "classic"), self.get_arg("load_ml_source", False))
-        guard_enabled = self.get_arg("load_ml_enable", False) and guard_mode != "off"
-        # Non-saving comparisons must use the last evaluated actual source,
-        # including an explicit learned choice when the legacy YAML flag is off.
-        read_for_plan = source_requested or (not save and guard_mode == "auto" and self.load_forecast_guard_selected == "ml")
-        if self.get_arg("load_ml_enable", False) and (read_for_plan or (guard_enabled and save)):
-            observed_ml_forecast = self.fetch_ml_load_forecast(self.now_utc, save=save and read_for_plan)
-            load_ml_forecast = observed_ml_forecast if read_for_plan else {}
-            if not save and guard_mode == "auto":
-                if self.load_forecast_guard_selected != "ml":
-                    load_ml_forecast = {}
+        if self.get_arg("load_ml_enable", False) and self.get_arg("load_ml_source", False):
+            load_ml_forecast = self.fetch_ml_load_forecast(self.now_utc, save=save)
             if load_ml_forecast:
-                self.load_forecast_only = True
+                self.load_forecast_only = True  # Use only ML forecast for load if enabled and we have data
 
         # Fetch extra load forecast
         self.load_forecast, self.load_forecast_array = self.fetch_extra_load_forecast(self.now_utc, load_ml_forecast)
@@ -2039,27 +2024,18 @@ class Fetch:
         if self.import_today:
             self.cost_today_sofar, self.carbon_today_sofar = self.today_cost(self.import_today, self.export_today, self.car_charging_energy, self.load_minutes, save=save)
 
-        guard_changed = False
-        if guard_enabled and save and self.load_minutes:
-            load_ml_forecast, _, guard_changed = self.apply_load_forecast_guard(observed_ml_forecast, load_ml_forecast)
-
         if self.load_minutes and not self.load_forecast_only and not self.load_forecast_history:
             # Apply modal filter to historical data. Skipped for days_previous_auto: the weighted-bucket
             # forecast deliberately ignores missing-data buckets, so the gap-filling/padding the modal filter
             # applies would mask exactly the gaps it is designed to exclude.
-            cached = self.load_forecast_guard_classic
-            if cached is not None and cached[1] is not None:
-                self.load_minutes, self.days_previous, self.days_previous_weight = cached[1]
-            else:
-                self.previous_days_modal_filter(self.load_minutes)
+            self.previous_days_modal_filter(self.load_minutes)
             self.log("Historical days now {} weight {}".format(self.days_previous, self.days_previous_weight))
 
         # Weighted-bucket historical load forecast (days_previous_auto). Built here as it needs load_minutes
         # after the power fill. load_ml takes precedence if it already set the forecast-only load source.
         # Also runs with under a day of history, forecasting from what has been recorded today (batpred#5548).
         if self.load_forecast_history and self.load_minutes and not self.load_forecast_only:
-            cached = self.load_forecast_guard_classic
-            hist_forecast = cached[0] if cached is not None else self.compute_load_forecast_history(self.now_utc)
+            hist_forecast = self.compute_load_forecast_history(self.now_utc)
             if hist_forecast:
                 self.load_forecast_only = True
                 for minute, value in hist_forecast.items():
@@ -2078,11 +2054,11 @@ class Fetch:
 
         # Load today vs actual
         if self.load_minutes:
-            self.load_inday_adjustment = self.load_today_comparison(self.load_minutes, self.load_forecast, self.car_charging_energy, self.import_today, self.minutes_now, save=save, using_load_ml_forecast=bool(load_ml_forecast))
+            self.load_inday_adjustment = self.load_today_comparison(self.load_minutes, self.load_forecast, self.car_charging_energy, self.import_today, self.minutes_now, save=save)
         else:
             self.load_inday_adjustment = 1.0
 
-        force_replan = dynamic_load_car_changed or octopus_surplus_changed or io_confirmed_changed or guard_changed
+        force_replan = dynamic_load_car_changed or octopus_surplus_changed or io_confirmed_changed
         # Compare on the change-detection signature, not the raw slots, so the per-cycle re-clocking
         # of an in-progress dispatch (start advanced to now, energy scaled to remaining time) does not
         # force a replan every cycle while a slot is active - only genuine slot changes do
@@ -4591,284 +4567,17 @@ class Fetch:
                 },
             )
 
-    def classic_load_forecast_for_guard(self):
-        """Build the unadjusted classic forecast without changing the selected source."""
-        if self.load_forecast_history:
-            forecast = self.compute_load_forecast_history(self.now_utc)
-            self.load_forecast_guard_classic = (forecast, None)
-            return forecast
-        # The modal filter changes the load history in place, so reproduce it on
-        # a private copy when scoring the manual days_previous forecast.
-        data = self.load_minutes.copy()
-        days, weights = self.days_previous, self.days_previous_weight
-        self.days_previous, self.days_previous_weight = days.copy(), weights.copy()
-        try:
-            self.previous_days_modal_filter(data)
-            forecast = {}
-            cumulative = 0.0
-            for minute in range(0, self.minutes_now + self.forecast_minutes + self.plan_interval_minutes, PREDICT_STEP):
-                energy, _ = self.get_filtered_load_minute(data, minute - self.minutes_now, historical=True, step=PREDICT_STEP)
-                for offset in range(PREDICT_STEP):
-                    forecast[minute + offset] = dp4(cumulative + energy * offset / PREDICT_STEP)
-                cumulative += energy
-            forecast[minute + PREDICT_STEP] = dp4(cumulative)
-            self.load_forecast_guard_classic = (forecast, (data, self.days_previous.copy(), self.days_previous_weight.copy()))
-            return forecast
-        finally:
-            self.days_previous, self.days_previous_weight = days, weights
-
-    def apply_load_forecast_guard(self, observed_ml, selected_ml):
-        """Apply an optional source veto without losing separately configured forecasts."""
-        use_ml, changed = self.update_load_forecast_guard(observed_ml)
-        cached = self.load_forecast_guard_classic
-        classic = cached[0] if cached is not None else {}
-        if cached is not None:
-            self.publish_classic_load_forecast(classic)
-        desired = observed_ml if use_ml and self.load_forecast_guard_selected == "ml" else {}
-        if selected_ml and selected_ml is not desired:
-            # Remove only the preliminary household model, preserving extra forecasts.
-            self.load_forecast_array = self.load_forecast_array[1:]
-            self.load_forecast = {}
-            for forecast in self.load_forecast_array:
-                for minute, value in forecast.items():
-                    self.load_forecast[minute] = self.load_forecast.get(minute, 0) + value
-            self.load_forecast_only = self.get_arg("load_forecast_only", False)
-            selected_ml = {}
-        if desired and not selected_ml:
-            self.load_forecast_array.insert(0, desired)
-            for minute, value in desired.items():
-                self.load_forecast[minute] = self.load_forecast.get(minute, 0) + value
-            selected_ml = desired
-            self.load_forecast_only = True
-        if self.load_forecast_guard_selected == "classic":
-            self.load_forecast_only = False
-        return selected_ml, classic, changed
-
-    def publish_classic_load_forecast(self, forecast):
-        """Expose the counterfactual historical curve on the same household baseline as the candidates."""
-        start = self.minutes_now
-        baseline = self.guard_actual_load(int(self.midnight_utc.timestamp() // 60), start)
-        results = {}
-        if forecast and baseline is not None:
-            total = baseline
-            for minute in range(start, start + min(self.forecast_minutes, 2880) + 1):
-                if minute > start:
-                    before, after = forecast.get(minute - 1), forecast.get(minute)
-                    if before is None or after is None or not math.isfinite(before) or not math.isfinite(after):
-                        results = {}
-                        break
-                    total += max(after - before, 0)
-                    if minute % 1440 == 0:
-                        total = 0
-                if minute % PREDICT_STEP == 0:
-                    stamp = self.midnight_utc + timedelta(minutes=minute)
-                    results[stamp.strftime(TIME_FORMAT)] = dp4(total)
-        self.dashboard_item("sensor." + self.prefix + "_load_historical_forecast", state="active" if results else "unavailable", attributes={"friendly_name": "Historical Household Forecast", "results": results}, app="load_ml")
-
-    def guard_actual_load(self, start, duration):
-        """Measured household energy in a UTC interval; never fill missing actuals with a forecast."""
-        now = int(self.now_utc.timestamp() // 60)
-        newer, older = now - start - duration, now - start
-        if newer < 0 or self.load_minutes_source not in ("load_today", "ge_cloud"):
-            return None
-        channels = [self.load_minutes]
-        if self.car_charging_hold:
-            # Threshold-inferred EV energy is not independent measured truth.
-            if not self.car_charging_energy:
-                return None
-            channels.append(self.car_charging_energy)
-        if self.iboost_energy_subtract and self.iboost_energy_today:
-            channels.append(self.iboost_energy_today)
-        for channel in channels:
-            for minute in range(newer, older + 1):
-                value = channel.get(minute, None)
-                if value is None or not math.isfinite(value):
-                    return None
-        total = 0.0
-        for minute in range(newer, older, PREDICT_STEP):
-            load, _ = self.get_filtered_load_window(self.load_minutes, range(minute, minute + PREDICT_STEP), PREDICT_STEP)
-            total += load
-        return total
-
-    def update_load_forecast_guard(self, ml_forecast, classic_forecast=None):
-        """Record paired forecasts, publish real-world scores and optionally select classic load."""
-        import hashlib
-        import json
-        from ha import run_async
-
-        now = int(self.now_utc.timestamp() // 60)
-        mode = self.get_arg("load_ml_guard_mode", "monitor")
-        if mode not in ("monitor", "auto"):
-            mode = "monitor"
-        # Reset only this evidence when a load definition changes. Never touch the
-        # neural model, ML history, inverter services, EV controls or tariff settings.
-        definition = [
-            self.get_arg(key, None, indirect=False) for key in ("load_today", "load_power", "car_charging_energy", "car_energy_reported_load", "car_charging_hold", "iboost_energy_today", "iboost_energy_subtract", "days_previous", "days_previous_auto")
-        ]
-        definition.extend([self.car_charging_hold, self.iboost_energy_subtract, self.base_load])
-        fingerprint = hashlib.sha256(json.dumps(definition, sort_keys=True, default=str).encode()).hexdigest()
-        guard = self.load_forecast_guard
-        if guard is None or guard.fingerprint != fingerprint:
-            guard = self.load_forecast_guard = LoadForecastGuard(fingerprint)
-            self.load_forecast_guard_classic_available = None
-        storage = self.components.get_component("storage") if self.components else None
-        if storage and not guard.loaded:
-            try:
-                stored = run_async(storage.load("predbat", "load_forecast_accuracy"))
-                if isinstance(stored, dict):
-                    guard.restore(stored, now)
-                    guard.loaded = True
-                elif stored is None:
-                    # Storage cannot distinguish empty from temporarily unreadable.
-                    # Buffer evidence, then retry across ten minutes before creating
-                    # a new store; an exception never counts as an empty read.
-                    guard.empty_reads.append(now)
-                    if len(set(guard.empty_reads)) >= 3 and now - guard.empty_reads[0] >= 10:
-                        guard.loaded = True
-            except Exception as exc:
-                self.log("Warn: Load forecast accuracy: could not read evidence: {}".format(exc))
-        guard.advance(now, self.guard_actual_load)
-
-        def setting(name, default, low, high):
-            """Read bounded numeric thresholds without allowing invalid YAML to stop a plan."""
-            try:
-                value = float(self.get_arg(name, default))
-                return min(max(value, low), high) if math.isfinite(value) else default
-            except (TypeError, ValueError):
-                return default
-
-        thresholds = (int(setting("load_ml_guard_min_days", 3, 2, 5)), setting("load_ml_guard_error_kwh", 3.0, 0.1, 100), setting("load_ml_guard_error_percent", 40.0, 1, 1000))
-        available = bool(ml_forecast)
-        guard.update_availability(now, available, self.load_ml_forecast_problem)
-        reason = guard.judge(now, *thresholds)
-        if not available:
-            reason = self.load_ml_forecast_problem
-        source_choice, auto_default, requested = source_settings(mode, self.get_arg("load_forecast_source", "auto"), self.get_arg("load_forecast_auto_default", "classic"), self.get_arg("load_ml_source", False))
-        judgments = {"ml": reason}
-        if classic_forecast is None:
-            capture_due = available and guard.last_capture != now // 60
-            external_only = self.get_arg("load_forecast_only", False)
-            if mode == "auto":
-                # Probe selection with Historical assumed available to determine
-                # whether this cycle needs a fresh curve for the actual plan.
-                recommendation = "classic" if guard.fallback or not available else "ml"
-                provisional = recommendation if requested else "classic"
-                if provisional == "classic" and external_only:
-                    provisional = "external"
-                provisional, _ = choose_planning_source(
-                    source_choice,
-                    auto_default,
-                    provisional,
-                    recommendation,
-                    {"ml": available, "classic": True, "external": len(self.load_forecast_array) > int(requested and available)},
-                    judgments,
-                    external_only=external_only,
-                )
-                needs_historical = provisional == "classic"
-            else:
-                needs_historical = not external_only and not (requested and available)
-            if capture_due or needs_historical or self.load_forecast_guard_classic_available is None:
-                classic_forecast = self.classic_load_forecast_for_guard()
-                self.load_forecast_guard_classic_available = bool(classic_forecast)
-            else:
-                classic_forecast = self.load_forecast_guard_classic_available
-        if isinstance(classic_forecast, dict) and classic_forecast:
-            if ml_forecast:
-                guard.capture(now, self.minutes_now, ml_forecast, classic_forecast)
-        use_ml = available and not (mode == "auto" and guard.fallback and classic_forecast)
-        if guard.fallback and not classic_forecast and available:
-            reason = "classic_unavailable"
-        if not requested:
-            selected = "classic" if not self.get_arg("load_forecast_only", False) else "external"
-        else:
-            selected = "ml" if use_ml else "classic" if not self.get_arg("load_forecast_only", False) else "external"
-        recommended = "classic" if (guard.fallback and classic_forecast) or not available else "ml"
-        selection_kind = "automatic"
-        if mode == "auto":
-            available_sources = {"ml": available, "classic": bool(classic_forecast), "external": len(self.load_forecast_array) > int(requested and available)}
-            selected, selection_kind = choose_planning_source(source_choice, auto_default, selected, recommended, available_sources, judgments, external_only=self.get_arg("load_forecast_only", False))
-            use_ml = selected == "ml"
-        self.load_forecast_guard_fallback = selected != "ml" if mode == "auto" else guard.fallback
-        previous = self.load_forecast_guard_selected
-        self.load_forecast_guard_selected = selected
-        message = (selected, reason, mode, source_choice, auto_default, selection_kind)
-        if message != guard.last_message:
-            warn = reason in ("ml_worse_than_classic", "classic_unavailable", "invalid_forecast", "stale_or_short_forecast", "model_stale", "model_fallback_stale", "model_validation_failed", "model_fallback_validation_failed")
-            text = "Load forecast accuracy: {} mode, selected {}, reason {}".format(mode, selected, reason)
-            self.log(("Warn: " if warn else "Info: ") + text)
-            if self.get_arg("load_ml_guard_notify", False) and (warn or (previous == "classic" and selected == "ml")):
-                try:
-                    self.call_notify(text)
-                except Exception as exc:
-                    self.log("Warn: Load forecast accuracy: notification failed: {}".format(exc))
-            guard.last_message = message
-        self.dashboard_item(
-            "sensor." + self.prefix + "_load_ml_accuracy",
-            state="fallback" if requested and not use_ml else reason,
-            attributes={
-                "friendly_name": "Load Forecast Accuracy",
-                "updated_at": self.now_utc.isoformat(),
-                "icon": "mdi:chart-line",
-                "mode": mode,
-                "selected_source": selected,
-                "source_policy": source_choice,
-                "auto_default_source": auto_default,
-                "selection_kind": selection_kind,
-                "reason": reason,
-                "recommended_source": recommended,
-                "fallback_horizon_hours": guard.trigger_horizon // 60 if guard.trigger_horizon else None,
-                "scores": guard.scores(),
-                "models": ["classic", "ml"],
-                "candidate_status": {"ml": "active" if available else self.load_ml_forecast_problem},
-                "model_scores": {"ml": guard.scores()},
-                "pending_windows": sum(r["actual"] is None for r in guard.records),
-                "permission_retained_during_outage": not available and not guard.fallback,
-                "base_load_w": self.base_load * 1000,
-            },
-            app="load_ml",
-        )
-        # Persist changed snapshots and measured actuals promptly, so a restart
-        # cannot restore one model from an older, incomplete hourly checkpoint.
-        if storage and guard.loaded and guard.dirty:
-            try:
-                if run_async(storage.save("predbat", "load_forecast_accuracy", guard.serialise(), format="json", expiry=self.now_utc + timedelta(days=9))):
-                    guard.dirty = False
-                    guard.last_save = now
-            except Exception as exc:
-                self.log("Warn: Load forecast accuracy: could not save evidence: {}".format(exc))
-        return use_ml, (previous is not None and previous != selected) or (previous is None and requested and (not use_ml))
-
     def fetch_ml_load_forecast(self, now_utc, save=True):
         """
         Fetches ML load forecast from sensor
         and returns it as a minute_data dictionary
         """
         # Use ML Model for load prediction
-        entity_id = "sensor." + self.prefix + "_load_ml_forecast"
-        problem = "load_ml_forecast_problem"
-        setattr(self, problem, "ml_unavailable")
-        # An invalid model may still publish yesterday's results. Never silently
-        # consume those merely because the results attribute is non-empty.
-        status = self.get_state_wrapper(entity_id)
-        if status != "active":
-            setattr(self, problem, "model_{}".format(status or "unavailable"))
-            return {}
-        load_ml_forecast = self.get_state_wrapper(entity_id, attribute="results")
+        load_ml_forecast = self.get_state_wrapper("sensor." + self.prefix + "_load_ml_forecast", attribute="results")
         if load_ml_forecast:
-            try:
-                stamps = sorted(str2time(stamp) for stamp in load_ml_forecast)
-                if not stamps or stamps[0] > now_utc + timedelta(minutes=PREDICT_STEP) or now_utc - stamps[0] > timedelta(minutes=60) or stamps[-1] < now_utc + timedelta(hours=24):
-                    setattr(self, problem, "stale_or_short_forecast")
-                    return {}
-                if any((b - a).total_seconds() > PREDICT_STEP * 60 for a, b in zip(stamps, stamps[1:])) or any(not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0 for value in load_ml_forecast.values()):
-                    setattr(self, problem, "invalid_forecast")
-                    return {}
-            except (TypeError, ValueError):
-                setattr(self, problem, "invalid_forecast")
-                return {}
             if save:
                 self.log_replay_ml_forecast(load_ml_forecast)
-            self.log("Loading ML load forecast from {}".format(entity_id))
+            self.log("Loading ML load forecast from sensor.{}_load_ml_forecast".format(self.prefix))
             # Convert format from dict to array
             if isinstance(load_ml_forecast, dict):
                 data_array = []

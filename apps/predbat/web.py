@@ -3094,26 +3094,8 @@ chart.render();
         """
         postdata = await request.post()
 
-        guard_entity = "select." + self.prefix + "_load_ml_guard_mode"
-        source_entities = {
-            "select." + self.prefix + "_load_forecast_source": ("auto", "classic", "ml"),
-            "select." + self.prefix + "_load_forecast_auto_default": ("classic", "ml"),
-        }
-        guard_submitted = False
-        for field in postdata:
-            if field.replace("__", ".") == guard_entity:
-                if postdata[field] not in ("off", "monitor", "auto"):
-                    raise web.HTTPBadRequest(text="Choose Off, Monitoring only or Automatic fallback")
-                guard_submitted = True
-            elif field.replace("__", ".") in source_entities:
-                if postdata[field] not in source_entities[field.replace("__", ".")]:
-                    raise web.HTTPBadRequest(text="Choose a supported load forecast source")
-                guard_submitted = True
-
         # Process only the submitted form data
         for pitem in postdata:
-            if pitem == "_load_ml_guard_return_chart":
-                continue
             new_value = postdata[pitem]
             if pitem:
                 pitem = pitem.replace("__", ".")
@@ -3130,13 +3112,6 @@ chart.render();
             self.log("Web interface setting {} to {}".format(pitem, new_value))
             await self.set_state_external(pitem, new_value)
 
-        if guard_submitted:
-            # Use the normal persisted Config setting, so the choice survives an
-            # immediate restart and an old apps.yaml default does not pin it back.
-            self.base.save_current_config()
-            return_chart = postdata.get("_load_ml_guard_return_chart")
-            if return_chart in ("LoadML", "LoadMLPower"):
-                raise web.HTTPFound("./charts?chart=" + return_chart)
         raise web.HTTPFound("./config")
 
     def render_delete_button(self, nested_row_id):
@@ -3781,14 +3756,12 @@ chart.render();
 
             # Get ML forecast from load_forecast_ml entity results
             load_ml_forecast = self.get_entity_results("sensor." + self.prefix + "_load_ml_forecast")
-            historical_forecast = self.get_entity_results("sensor." + self.prefix + "_load_historical_forecast")
 
             series_data = [
                 {"name": "Load (Actual)", "data": load_today, "opacity": "1.0", "stroke_width": "3", "stroke_curve": "smooth", "color": "#3291a8"},
                 {"name": "Forecast (+1h)", "data": load_today_h1, "opacity": "0.7", "stroke_width": "2", "stroke_curve": "smooth", "color": "#f5a442"},
                 {"name": "Forecast (+8h)", "data": load_today_h8, "opacity": "0.7", "stroke_width": "2", "stroke_curve": "smooth", "color": "#9b59b6"},
                 {"name": "Load (ML Forecast)", "data": load_ml_forecast, "opacity": "1.0", "stroke_width": "3", "stroke_curve": "smooth", "color": "#eb2323"},
-                {"name": "Load (Historical Forecast)", "data": historical_forecast, "opacity": "0.8", "stroke_width": "2", "stroke_curve": "smooth", "color": "#3498db"},
             ]
             text += self.render_chart(series_data, "kWh", "ML Load Forecast", now_str)
         elif chart == "LoadMLPower":
@@ -4066,173 +4039,6 @@ chart.render();
 
         return text
 
-    def get_load_ml_accuracy_html(self, chart="LoadML"):
-        """Readable accuracy status and prospective error scores above the LoadML charts."""
-        mode = self.base.get_arg("load_ml_guard_mode", "monitor")
-        mode = mode if mode in ("off", "monitor", "auto") else "monitor"
-        from load_forecast_source import SOURCE_LABELS, DEFAULT_SOURCE_OPTIONS, source_settings
-
-        choice, default, _ = source_settings(mode, self.base.get_arg("load_forecast_source", "auto"), self.base.get_arg("load_forecast_auto_default", "classic"), False)
-        raw = self.get_state_wrapper("sensor." + self.prefix + "_load_ml_accuracy", raw=True)
-        raw = raw if isinstance(raw, dict) else {}
-        attributes = raw.get("attributes")
-        attributes = attributes if isinstance(attributes, dict) else {}
-        reason = attributes.get("reason", "")
-        reason = reason if isinstance(reason, str) else ""
-        source_key = attributes.get("selected_source", "")
-        source_key = source_key if isinstance(source_key, str) else ""
-        recommendation_key = attributes.get("recommended_source", "")
-        recommendation_key = recommendation_key if isinstance(recommendation_key, str) else ""
-        source = {"ml": "LoadML", "classic": "Historical", "external": "External forecast"}.get(source_key, "Awaiting first report")
-        recommendation = {"ml": "LoadML earned selection", "classic": "Historical forecast"}.get(recommendation_key, "Collecting evidence")
-        headline, tone = "Collecting evidence", "info"
-        explanations = {
-            "measuring": "Recording forecasts and waiting for their actual consumption. Decisions need results from several days.",
-            "historical_preferred": "LoadML has not shown a clear, sustained improvement over the historical forecast on both the 8-hour and 24-hour checks.",
-            "ml_earned": "LoadML earned selection by consistently beating historical on both the 8-hour and 24-hour checks. Its accuracy is still being monitored.",
-            "within_limits": "No sustained error above the guard limits. The table shows which forecast has been closer to actual load.",
-            "ml_worse_than_classic": "LoadML has repeatedly been less accurate than the historical forecast.",
-            "classic_unavailable": "The historical forecast cannot be built. Valid ML data is kept instead of replacing it with empty load.",
-            "stale_or_short_forecast": "The ML forecast is out of date or has too little future coverage.",
-            "invalid_forecast": "The ML forecast contains missing or invalid values.",
-        }
-        explanation = explanations.get(reason, "Waiting for the first accuracy report from a PredBat planning cycle.")
-        if reason == "within_limits":
-            headline = "Within guard limits"
-        elif reason == "ml_earned":
-            headline = "LoadML earned selection"
-        elif reason == "historical_preferred":
-            headline = "Historical preferred"
-        elif reason == "ml_worse_than_classic":
-            headline, tone = ("Historical fallback active" if mode == "auto" and attributes.get("selected_source") == "classic" else "Warning: ML is less accurate"), "warning"
-            horizon = attributes.get("fallback_horizon_hours")
-            if horizon in (8, 24):
-                explanation += " The {}-hour check triggered the warning.".format(horizon)
-        elif reason in ("classic_unavailable", "stale_or_short_forecast", "invalid_forecast"):
-            headline, tone = "Forecast warning", "warning"
-        elif reason.startswith("model_") or reason == "ml_unavailable":
-            headline = "ML unavailable"
-            explanation = "ML is training or currently unavailable. The planning source shown below is the source reported by the guard."
-        if reason == "measuring":
-            recommendation = "Collecting evidence"
-        if mode == "monitor":
-            explanation += " Monitoring records and warns; it does not automatically change forecast selection."
-        elif mode == "auto":
-            if choice == "auto" and default == "classic":
-                explanation += " Automatic mode starts with historical and only permits LoadML after it earns selection. ML must also be enabled as a planning source."
-            elif choice == "auto":
-                explanation += " Automatic uses the chosen default while evidence is insufficient, then follows the accuracy checks. Established poor performance overrides a learned default."
-            selection_kind = attributes.get("selection_kind")
-            if selection_kind == "manual":
-                headline, tone = "Manual source selection", "info"
-                explanation = "The requested source supplies the plan while it is available and valid. Accuracy comparisons continue, but automatic accuracy switching is bypassed."
-            elif selection_kind in ("manual_unavailable", "default_unavailable"):
-                headline, tone = "Requested source unavailable", "warning"
-                explanation = "The requested source is unavailable or invalid. The planning source below shows the usable fallback selected for this cycle."
-            elif selection_kind == "automatic_default":
-                headline, tone = "Using automatic default", "info"
-                explanation = "The chosen default supplies the plan while the accuracy checks collect sufficient evidence. This is a provisional choice, not an earned recommendation."
-        stale = False
-        report_time = attributes.get("updated_at") or raw.get("last_updated")
-        if report_time:
-            try:
-                age = (self.now_utc - str2time(report_time)).total_seconds()
-                stale = age > 15 * 60 or age < -5 * 60
-            except (ValueError, TypeError):
-                stale = True
-        if stale:
-            headline, tone = "Report out of date", "warning"
-            explanation = "There is no recent, reliable accuracy report. Sources and scores below are the last recorded values; wait for a new planning cycle."
-            recommendation = "Awaiting a fresh report"
-        if mode == "off":
-            headline, tone = "Monitoring off", "info"
-            explanation = "Accuracy recording is disabled. Select a monitoring mode below or in Config to collect real-world comparisons."
-            source, recommendation = "Not reported", "Monitoring is off"
-        scores = attributes.get("scores")
-        scores = scores if isinstance(scores, dict) and mode != "off" else {}
-
-        def error_value(value):
-            """A finite, non-negative energy error, or None for missing/malformed scores."""
-            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else None
-
-        rows = []
-        wins = {"LoadML": 0, "Historical": 0}
-        for horizon in (1, 8, 24):
-            row = scores.get("{}h".format(horizon), {})
-            row = row if isinstance(row, dict) else {}
-            count = row.get("samples", 0)
-            count = count if type(count) is int and count >= 0 else 0
-            ml, classic = error_value(row.get("ml_mae_kwh")), error_value(row.get("classic_mae_kwh"))
-            ready = count > 0 and ml is not None and classic is not None
-            winner = "Waiting for results" if not ready else "Similar" if abs(ml - classic) < 0.005 else "LoadML" if ml < classic else "Historical"
-            if winner in wins:
-                wins[winner] += 1
-            rows.append((horizon, count, ml, classic, ready, winner))
-        completed_checks = sum(row[4] for row in rows)
-        leader = "Collecting evidence"
-        if completed_checks:
-            if wins["LoadML"] == wins["Historical"]:
-                leader = "Similar accuracy" if not sum(wins.values()) else "Mixed results"
-            else:
-                name = max(wins, key=wins.get)
-                leader = "{} · {} of {} checks".format(name, wins[name], completed_checks)
-        if stale:
-            leader = "Awaiting a fresh report"
-        elif mode == "off":
-            leader = "Not reported"
-
-        def icon(paths, colour="green"):
-            """Render a decorative inline icon without remote font dependencies."""
-            return '<svg class="la-icon la-icon-{}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">{}</svg>'.format(colour, paths)
-
-        icons = (
-            icon('<rect x="4" y="5" width="16" height="16" rx="1"/><path d="M8 2v6m8-6v6M4 10h16m-12 5 3 3 6-6"/>'),
-            icon('<path d="M12 2 3 6v6c0 5 9 10 9 10s9-5 9-10V6l-9-4Z"/><path d="m7 12 3 3 7-7"/>', "blue"),
-            icon('<circle cx="12" cy="12" r="8"/><path d="M12 1v7m0 8v7M1 12h7m8 0h7"/>'),
-        )
-        text = web_helper.get_load_ml_accuracy_css()
-        text += '<section class="load-accuracy" aria-label="Load forecast accuracy"><div class="la-cards">'
-        for image, label, value in zip(icons, ("Planning source (last report)" if stale else "Planning source", "Guard mode", "Accuracy leader"), (source, {"off": "Off", "monitor": "Monitoring only", "auto": "Automatic fallback"}[mode], leader)):
-            text += '<div class="la-card">{}<div><span class="la-label">{}</span><strong>{}</strong></div></div>'.format(image, html_module.escape(label), html_module.escape(value))
-        text += '</div><div class="la-panel"><div class="la-panel-heading"><h2>Forecast accuracy · Last 7 days</h2>'
-        text += '<details class="la-settings"><summary>Forecast settings</summary><div class="la-settings-body">'
-        text += '<div class="la-status la-{}" role="status">{}</div><p>{}</p>'.format(tone, html_module.escape(headline), html_module.escape(explanation))
-        text += "<p>Guard recommendation: <strong>{}</strong>.</p>".format(html_module.escape(recommendation))
-        text += '<form class="la-source-form" method="post" action="./config">'
-        text += '<input type="hidden" name="_load_ml_guard_return_chart" value="{}">'.format(chart if chart in ("LoadML", "LoadMLPower") else "LoadML")
-        text += "<fieldset{}><legend>Planning source choice</legend>".format(" disabled" if mode != "auto" else "")
-        for name, title, options, current in (
-            ("load_forecast_source", "Planning source", tuple(SOURCE_LABELS), choice),
-            ("load_forecast_auto_default", "Default while collecting evidence", DEFAULT_SOURCE_OPTIONS, default),
-        ):
-            field = html_module.escape("select__" + self.prefix + "_" + name, quote=True)
-            text += '<label for="{0}">{1}</label><select id="{0}" name="{0}">'.format(field, title)
-            for option in options:
-                text += '<option value="{}"{}>{}</option>'.format(option, " selected" if option == current else "", SOURCE_LABELS[option])
-            text += "</select>"
-        text += '<button type="submit">Apply source</button></fieldset></form>'
-        if mode != "auto":
-            text += "<small>Select Automatic fallback to use the planning source controls.</small>"
-        field = html_module.escape("select__" + self.prefix + "_load_ml_guard_mode", quote=True)
-        text += '<form class="la-mode-form" method="post" action="./config"><input type="hidden" name="_load_ml_guard_return_chart" value="{}">'.format(chart if chart in ("LoadML", "LoadMLPower") else "LoadML")
-        text += '<label for="load-ml-guard-mode">Guard mode</label><select id="load-ml-guard-mode" name="{}">'.format(field)
-        for option, title in (("off", "Off"), ("monitor", "Monitoring only"), ("auto", "Automatic fallback")):
-            text += '<option value="{}"{}>{}</option>'.format(option, " selected" if option == mode else "", title)
-        text += '</select><button type="submit">Apply mode</button></form>'
-        text += "<small>Saved immediately; no restart needed. Accuracy records are kept.</small>"
-        text += '<details class="la-help"><summary>How selection works</summary><p>Automatic follows the accuracy checks. Its initial default is Historical. A learned default is provisional; established poor performance overrides it. Manual choices bypass accuracy qualification, but never availability checks. Guard mode does not enable ML for planning. The model must be enabled. Monitoring only records comparisons without switching sources; Off stops accuracy recording.</p>'
-        text += "<p>The accuracy leader summarises the lower average errors in the table. Automatic selection requires sustained evidence on both the 8-hour and 24-hour checks. Hourly windows overlap. Scores compare unadjusted household forecasts with later measured consumption.</p></details></div></details></div>"
-        if stale or tone == "warning" or mode == "off" or attributes.get("selection_kind") in ("manual", "automatic_default"):
-            text += '<p class="la-alert la-{}">{}: {}</p>'.format(tone, html_module.escape(headline), html_module.escape(explanation))
-        text += '<div class="la-table"><table><thead><tr><th scope="col">Window</th><th scope="col">LoadML error</th><th scope="col">Historical error</th><th scope="col">Closer forecast</th></tr></thead><tbody>'
-        for horizon, count, ml, classic, ready, winner in rows:
-            text += '<tr><th scope="row">{} hour{}<small>{} completed windows</small></th>'.format(horizon, "s" if horizon != 1 else "", count)
-            for name, value in (("LoadML", ml), ("Historical", classic)):
-                text += '<td class="{}">{}</td>'.format("la-best" if winner == name else "", "{:.2f} kWh".format(value) if ready else "&mdash;")
-            text += '<td><span class="{}">{}</span></td></tr>'.format("la-winner" if winner in wins else "la-neutral", winner)
-        text += '</tbody></table></div><div class="la-footer"><span>ⓘ Lower error is better · 7-day average (kWh)</span><a href="./log">Open PredBat log ↗</a></div></div></section>'
-        return text
-
     async def html_charts(self, request):
         """
         Render apps.yaml as an HTML page
@@ -4264,14 +4070,9 @@ chart.render();
             text += f'<a href="./charts?chart=LoadMLPower" class="{"active" if chart == "LoadMLPower" else ""}">LoadMLPower</a>'
         text += "</div>"
 
-        if chart in ("LoadML", "LoadMLPower"):
-            text += self.get_load_ml_accuracy_html(chart)
-        if chart in ("LoadML", "LoadMLPower"):
-            text += '<div class="load-forecast-chart"><div id="chart"></div>' + self.get_chart(chart=chart) + "</div>"
-        else:
-            if chart not in ("MarginalCosts", "Curves", "PVCalibration", "PVAccuracy"):
-                text += '<div id="chart"></div>'
-            text += self.get_chart(chart=chart)
+        if chart not in ("MarginalCosts", "Curves", "PVCalibration", "PVAccuracy"):
+            text += '<div id="chart"></div>'
+        text += self.get_chart(chart=chart)
         text += "</body></html>\n"
         return web.Response(content_type="text/html", text=text)
 
@@ -5145,8 +4946,8 @@ chart.render();
                     text += '<select name="{}" id="{}" onchange="saveFilterValue(); this.form.submit();">'.format(useid, useid)
                     for option in options:
                         selected = option == value
-                        option_label = item.get("option_labels", {}).get(str(option), option if option else "None")
-                        text += '<option value="{}" label="{}" {}>{}</option>'.format(option, option_label, "selected" if selected else "", option_label)
+                        option_label = option if option else "None"
+                        text += '<option value="{}" label="{}" {}>{}</option>'.format(option, option_label, "selected" if selected else "", option)
                     text += "</select>\n"
                     text += f"</form></td>\n"
                 else:

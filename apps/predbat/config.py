@@ -19,7 +19,6 @@ and calculation options.
 """
 
 from predbat import THIS_VERSION
-from load_forecast_source import SOURCE_LABELS, DEFAULT_SOURCE_OPTIONS
 from const import OPTIONS_TIME, PREDBAT_MODE_OPTIONS, PREDBAT_MODE_CONTROL_CHARGEDISCHARGE
 
 # Predbat update options
@@ -1345,36 +1344,6 @@ CONFIG_ITEMS = [
         "icon": "mdi:state-machine",
         "default": PREDBAT_MODE_OPTIONS[PREDBAT_MODE_CONTROL_CHARGEDISCHARGE],
         "reset_inverter_force": True,
-    },
-    {
-        "name": "load_ml_guard_mode",
-        "enable": "load_ml_enable",
-        "friendly_name": "LoadML forecast guard mode",
-        "type": "select",
-        "options": ["off", "monitor", "auto"],
-        "option_labels": {"off": "Off", "monitor": "Monitoring only", "auto": "Automatic fallback"},
-        "icon": "mdi:shield-check",
-        "default": "monitor",
-    },
-    {
-        "name": "load_forecast_source",
-        "enable": "load_ml_enable",
-        "friendly_name": "Load forecast planning source in Automatic mode",
-        "type": "select",
-        "options": list(SOURCE_LABELS),
-        "option_labels": SOURCE_LABELS,
-        "icon": "mdi:chart-line",
-        "default": "auto",
-    },
-    {
-        "name": "load_forecast_auto_default",
-        "enable": "load_ml_enable",
-        "friendly_name": "Default load source while Automatic collects evidence",
-        "type": "select",
-        "options": list(DEFAULT_SOURCE_OPTIONS),
-        "option_labels": {key: SOURCE_LABELS[key] for key in DEFAULT_SOURCE_OPTIONS},
-        "icon": "mdi:chart-line",
-        "default": "classic",
     },
     {
         "name": "update",
@@ -3151,14 +3120,6 @@ APPS_SCHEMA = {
     "load_power_fill_enable": {"type": "boolean"},
     "load_history_fill_enable": {"type": "boolean"},
     "load_ml_enable": {"type": "boolean"},
-    "load_ml_regression_enable": {"type": "boolean", "description": "Deprecated: Regression has been removed; this setting is ignored"},
-    "load_ml_guard_mode": {"type": "string"},
-    "load_forecast_source": {"type": "string"},
-    "load_forecast_auto_default": {"type": "string"},
-    "load_ml_guard_min_days": {"type": "integer", "min": 2, "max": 5},
-    "load_ml_guard_error_kwh": {"type": "float", "min": 0.1, "max": 100, "description": "Qualification-only absolute error limit per 24 hours; does not set the relative fallback threshold"},
-    "load_ml_guard_error_percent": {"type": "float", "min": 1, "max": 1000, "description": "Qualification-only percentage error limit; does not set the relative fallback threshold"},
-    "load_ml_guard_notify": {"type": "boolean"},
     "load_ml_retrain_interval_hours": {"type": "integer", "min": 1, "max": 48},
     "gateway_device_id": {"type": "string", "empty": False},
     "gateway_mqtt_host": {"type": "string", "empty": False},
